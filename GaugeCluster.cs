@@ -1,5 +1,5 @@
 // ============================================================================
-// GaugeCluster.cs v1.10 - An all-in-one HUD instrument cluster for NinjaTrader 8:
+// GaugeCluster.cs v1.11 - An all-in-one HUD instrument cluster for NinjaTrader 8:
 //   * ADX(14)  - Semicircular speedometer (0-80 scale; zones 0-20 grey,
 //     20-25 amber, 25-50 green, 50-80 red) with two customizable radial
 //     threshold ticks (default 28 and 32), dynamic regime labels with
@@ -12,10 +12,9 @@
 //     with bright contrast marker and readout tints.
 //   * EMA Bias Badge (Optional, default OFF) - Compact BULL / BEAR readout
 //     comparing Close against a configurable EMA (default 21).
-//   * ATR(14)  - Vertical thermometer measured in ticks (0-60 scale) with
-//     customizable floor and ceiling threshold lines (default 5t and 44t),
-//     zone-matched mercury and high-contrast tick readout, and LOCKED LOW /
-//     LOCKED HIGH status alerts.
+//   * ATR(14)  - Vertical thermometer measured in ticks with Auto-Detect
+//     instrument scaling (ES/MES vs. NQ/MNQ) or Custom floor/ceiling/max
+//     thresholds, proportional zone colors, and LOCKED LOW / LOCKED HIGH alerts.
 //   * Optional Audio/Visual Alerts (default OFF) - Threshold crossing alerts
 //     for ADX Momentum entry, +DI/-DI directional flips, ATR Lock state
 //     changes, and RSI extremes with a clickable mute/unmute bell icon.
@@ -26,8 +25,7 @@
 //   * Rounded-corner opaque background card with adjustable opacity (0-100%)
 //     that dynamically adjusts height based on active optional modules.
 //   * Full-panel drag-and-drop repositioning anywhere inside the price panel
-//     (including above MiddleLeft/MiddleRight centerline) with automatic
-//     edge clamping so the card never slides off the top or bottom edge.
+//     with automatic edge clamping so the card never slides off-screen.
 //   * Cached DirectWrite factory and TextFormats for zero-allocation text
 //     rendering on chart refreshes.
 //
@@ -60,12 +58,19 @@ public enum GaugeClusterPosition
     BottomRight
 }
 
+public enum GaugeClusterPreset
+{
+    Auto,
+    ES_MES,
+    NQ_MNQ,
+    Custom
+}
+
 namespace NinjaTrader.NinjaScript.Indicators
 {
     public class GaugeCluster : Indicator
     {
         private const double AdxScaleMax = 80.0;
-        private const double AtrScaleMax = 60.0;
 
         private ADX adxSeries;
         private DM dmSeries;
@@ -86,6 +91,11 @@ namespace NinjaTrader.NinjaScript.Indicators
         private bool hasRsi;
         private bool hasAtr;
         private bool hasEma;
+
+        // Effective ATR bounds resolved from InstrumentPreset.
+        private double activeAtrFloor;
+        private double activeAtrCeiling;
+        private double activeAtrMax;
 
         // Previous-bar state tracking for rising-edge alert triggers.
         private bool prevStateInitialized;
@@ -116,7 +126,7 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             if (State == State.SetDefaults)
             {
-                Description = "Compact HUD instrument cluster displaying an ADX speedometer, directional DI bar, RSI slider, optional EMA bias, ATR tick thermometer, and threshold alerts.";
+                Description = "Compact HUD instrument cluster displaying an ADX speedometer, directional DI bar, RSI slider, optional EMA bias, auto-scaled ATR tick thermometer, and threshold alerts.";
                 Name = "GaugeCluster";
                 Calculate = Calculate.OnBarClose;
                 IsOverlay = true;
@@ -125,6 +135,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 IsSuspendedWhileInactive = true;
 
                 // Indicator parameters
+                InstrumentPreset = GaugeClusterPreset.Auto;
                 AdxPeriod = 14;
                 AdxLowThreshold = 28.0;
                 AdxHighThreshold = 32.0;
@@ -133,6 +144,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 AtrPeriod = 14;
                 AtrFloorTicks = 5.0;
                 AtrCeilingTicks = 44.0;
+                AtrScaleMaxTicks = 60.0;
                 EmaPeriod = 21;
 
                 // Directional feature toggles
@@ -158,6 +170,8 @@ namespace NinjaTrader.NinjaScript.Indicators
             }
             else if (State == State.DataLoaded)
             {
+                ResolveAtrPreset();
+
                 adxSeries = ADX(AdxPeriod);
                 dmSeries = DM(AdxPeriod);
                 rsiSeries = RSI(RsiPeriod, RsiSmooth);
@@ -180,6 +194,41 @@ namespace NinjaTrader.NinjaScript.Indicators
                     writeFactory.Dispose();
                     writeFactory = null;
                 }
+            }
+        }
+
+        private void ResolveAtrPreset()
+        {
+            GaugeClusterPreset resolved = InstrumentPreset;
+            if (resolved == GaugeClusterPreset.Auto)
+            {
+                string masterName = (Instrument != null && Instrument.MasterInstrument != null)
+                    ? Instrument.MasterInstrument.Name.ToUpperInvariant()
+                    : string.Empty;
+
+                if (masterName == "NQ" || masterName == "MNQ")
+                    resolved = GaugeClusterPreset.NQ_MNQ;
+                else
+                    resolved = GaugeClusterPreset.ES_MES;
+            }
+
+            switch (resolved)
+            {
+                case GaugeClusterPreset.NQ_MNQ:
+                    activeAtrFloor = 24.0;
+                    activeAtrCeiling = 180.0;
+                    activeAtrMax = 240.0;
+                    break;
+                case GaugeClusterPreset.ES_MES:
+                    activeAtrFloor = 5.0;
+                    activeAtrCeiling = 44.0;
+                    activeAtrMax = 60.0;
+                    break;
+                default: // Custom
+                    activeAtrFloor = AtrFloorTicks;
+                    activeAtrCeiling = AtrCeilingTicks;
+                    activeAtrMax = Math.Max(10.0, AtrScaleMaxTicks);
+                    break;
             }
         }
 
@@ -342,8 +391,8 @@ namespace NinjaTrader.NinjaScript.Indicators
             int curDiDir = diPlusValue > diMinusValue ? 1 : (diMinusValue > diPlusValue ? -1 : 0);
 
             int curAtrLock = 0;
-            if (AtrFloorTicks > 0 && atrTicks < AtrFloorTicks) curAtrLock = -1;
-            else if (AtrCeilingTicks > 0 && atrTicks > AtrCeilingTicks) curAtrLock = 1;
+            if (activeAtrFloor > 0 && atrTicks < activeAtrFloor) curAtrLock = -1;
+            else if (activeAtrCeiling > 0 && atrTicks > activeAtrCeiling) curAtrLock = 1;
 
             int curRsiZone = 0;
             if (rsiValue < 30.0) curRsiZone = -1;
@@ -384,9 +433,9 @@ namespace NinjaTrader.NinjaScript.Indicators
                 if (AlertOnAtrLock && curAtrLock != prevAtrLockState)
                 {
                     if (curAtrLock == -1)
-                        triggers.Add("ATR LOCKED LOW (" + atrTicks.ToString("F0") + "t < " + AtrFloorTicks.ToString("F0") + "t)");
+                        triggers.Add("ATR LOCKED LOW (" + atrTicks.ToString("F0") + "t < " + activeAtrFloor.ToString("F0") + "t)");
                     else if (curAtrLock == 1)
-                        triggers.Add("ATR LOCKED HIGH (" + atrTicks.ToString("F0") + "t > " + AtrCeilingTicks.ToString("F0") + "t)");
+                        triggers.Add("ATR LOCKED HIGH (" + atrTicks.ToString("F0") + "t > " + activeAtrCeiling.ToString("F0") + "t)");
                     else
                         triggers.Add("ATR UNLOCKED (" + atrTicks.ToString("F0") + "t tradable)");
                 }
@@ -656,19 +705,22 @@ namespace NinjaTrader.NinjaScript.Indicators
                 SolidColorBrush atrHiBrush = greyHiBrush;
                 if (hasAtr)
                 {
-                    double frac = Math.Max(0.0, Math.Min(1.0, atrTicks / AtrScaleMax));
+                    double frac = Math.Max(0.0, Math.Min(1.0, atrTicks / activeAtrMax));
                     float fillH = (float)(atrH * frac);
-                    if (atrTicks < AtrFloorTicks)
+                    double greenCutoff = activeAtrMax * 0.37;
+                    double amberCutoff = activeAtrMax * 0.63;
+
+                    if (atrTicks < activeAtrFloor)
                     {
                         atrFillBrush = greyZoneBrush;
                         atrHiBrush = greyHiBrush;
                     }
-                    else if (atrTicks < 22.0)
+                    else if (atrTicks < greenCutoff)
                     {
                         atrFillBrush = greenZoneBrush;
                         atrHiBrush = greenHiBrush;
                     }
-                    else if (atrTicks < 38.0)
+                    else if (atrTicks < amberCutoff)
                     {
                         atrFillBrush = amberZoneBrush;
                         atrHiBrush = amberHiBrush;
@@ -684,27 +736,27 @@ namespace NinjaTrader.NinjaScript.Indicators
                 }
 
                 // Upper ATR ceiling line + label.
-                if (AtrCeilingTicks > 0 && AtrCeilingTicks <= AtrScaleMax)
+                if (activeAtrCeiling > 0 && activeAtrCeiling <= activeAtrMax)
                 {
-                    float ceilY = atrBottom - (float)(atrH * (AtrCeilingTicks / AtrScaleMax));
+                    float ceilY = atrBottom - (float)(atrH * (activeAtrCeiling / activeAtrMax));
                     RenderTarget.DrawLine(new Vector2(atrX - 4f, ceilY), new Vector2(atrX + atrW + 4f, ceilY), lineWhiteBrush, Math.Max(1f, 1.5f * s));
-                    DrawCenteredText(AtrCeilingTicks.ToString("F0"), atrCx, ceilY - 16f * s, 44f, 9f, dimBrush);
+                    DrawCenteredText(activeAtrCeiling.ToString("F0"), atrCx, ceilY - 16f * s, 48f, 9f, dimBrush);
                 }
 
                 // Lower ATR floor line + label.
-                if (AtrFloorTicks > 0 && AtrFloorTicks <= AtrScaleMax)
+                if (activeAtrFloor > 0 && activeAtrFloor <= activeAtrMax)
                 {
-                    float floorY = atrBottom - (float)(atrH * (AtrFloorTicks / AtrScaleMax));
+                    float floorY = atrBottom - (float)(atrH * (activeAtrFloor / activeAtrMax));
                     RenderTarget.DrawLine(new Vector2(atrX - 4f, floorY), new Vector2(atrX + atrW + 4f, floorY), lineWhiteBrush, Math.Max(1f, 1.5f * s));
-                    DrawCenteredText(AtrFloorTicks.ToString("F0"), atrCx, floorY + 3f * s, 44f, 9f, dimBrush);
+                    DrawCenteredText(activeAtrFloor.ToString("F0"), atrCx, floorY + 3f * s, 48f, 9f, dimBrush);
                 }
 
                 if (hasAtr)
                 {
-                    DrawCenteredText(atrTicks.ToString("F0") + "t", atrCx, atrBottom + 4f * s, 56f, 12f, atrHiBrush);
-                    if (atrTicks > AtrCeilingTicks)
+                    DrawCenteredText(atrTicks.ToString("F0") + "t", atrCx, atrBottom + 4f * s, 60f, 12f, atrHiBrush);
+                    if (activeAtrCeiling > 0 && atrTicks > activeAtrCeiling)
                         DrawCenteredText("LOCKED HIGH", atrCx, atrBottom + 20f * s, 84f, 10f, redHiBrush);
-                    else if (atrTicks < AtrFloorTicks)
+                    else if (activeAtrFloor > 0 && atrTicks < activeAtrFloor)
                         DrawCenteredText("LOCKED LOW", atrCx, atrBottom + 20f * s, 84f, 10f, redHiBrush);
                 }
 
@@ -887,48 +939,57 @@ namespace NinjaTrader.NinjaScript.Indicators
         // ---- Indicator Parameters -------------------------------------------
 
         [NinjaScriptProperty]
+        [Display(Name = "Instrument Preset", Description = "Auto detects ES/MES vs. NQ/MNQ tick scales; choose Custom to use manual ATR Floor, Ceiling, and Scale Max.", Order = 1, GroupName = "Parameters")]
+        public GaugeClusterPreset InstrumentPreset { get; set; }
+
+        [NinjaScriptProperty]
         [Range(2, 100)]
-        [Display(Name = "ADX Period", Description = "Lookback period for ADX and +DI/-DI.", Order = 1, GroupName = "Parameters")]
+        [Display(Name = "ADX Period", Description = "Lookback period for ADX and +DI/-DI.", Order = 2, GroupName = "Parameters")]
         public int AdxPeriod { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 80)]
-        [Display(Name = "ADX Low Marker", Description = "Lower ADX threshold tick on the dial (0 to hide).", Order = 2, GroupName = "Parameters")]
+        [Display(Name = "ADX Low Marker", Description = "Lower ADX threshold tick on the dial (0 to hide).", Order = 3, GroupName = "Parameters")]
         public double AdxLowThreshold { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 80)]
-        [Display(Name = "ADX High Marker", Description = "Upper ADX threshold tick on the dial (0 to hide).", Order = 3, GroupName = "Parameters")]
+        [Display(Name = "ADX High Marker", Description = "Upper ADX threshold tick on the dial (0 to hide).", Order = 4, GroupName = "Parameters")]
         public double AdxHighThreshold { get; set; }
 
         [NinjaScriptProperty]
         [Range(2, 100)]
-        [Display(Name = "RSI Period", Description = "Lookback period for RSI.", Order = 4, GroupName = "Parameters")]
+        [Display(Name = "RSI Period", Description = "Lookback period for RSI.", Order = 5, GroupName = "Parameters")]
         public int RsiPeriod { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 50)]
-        [Display(Name = "RSI Smooth", Description = "Smoothing period for RSI.", Order = 5, GroupName = "Parameters")]
+        [Display(Name = "RSI Smooth", Description = "Smoothing period for RSI.", Order = 6, GroupName = "Parameters")]
         public int RsiSmooth { get; set; }
 
         [NinjaScriptProperty]
         [Range(2, 100)]
-        [Display(Name = "ATR Period", Description = "Lookback period for ATR.", Order = 6, GroupName = "Parameters")]
+        [Display(Name = "ATR Period", Description = "Lookback period for ATR.", Order = 7, GroupName = "Parameters")]
         public int AtrPeriod { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0, 60)]
-        [Display(Name = "ATR Floor (Ticks)", Description = "Minimum volatility threshold in ticks (0 to hide).", Order = 7, GroupName = "Parameters")]
+        [Range(0, 1000)]
+        [Display(Name = "ATR Floor (Ticks)", Description = "Minimum volatility threshold in ticks when Instrument Preset is Custom (0 to hide).", Order = 8, GroupName = "Parameters")]
         public double AtrFloorTicks { get; set; }
 
         [NinjaScriptProperty]
-        [Range(0, 60)]
-        [Display(Name = "ATR Ceiling (Ticks)", Description = "Maximum volatility threshold in ticks (0 to hide).", Order = 8, GroupName = "Parameters")]
+        [Range(0, 1000)]
+        [Display(Name = "ATR Ceiling (Ticks)", Description = "Maximum volatility threshold in ticks when Instrument Preset is Custom (0 to hide).", Order = 9, GroupName = "Parameters")]
         public double AtrCeilingTicks { get; set; }
 
         [NinjaScriptProperty]
+        [Range(10, 1000)]
+        [Display(Name = "ATR Scale Max (Ticks)", Description = "Top of the ATR thermometer scale in ticks when Instrument Preset is Custom.", Order = 10, GroupName = "Parameters")]
+        public double AtrScaleMaxTicks { get; set; }
+
+        [NinjaScriptProperty]
         [Range(2, 500)]
-        [Display(Name = "EMA Period", Description = "EMA lookback period used when Show EMA Bias is enabled.", Order = 9, GroupName = "Parameters")]
+        [Display(Name = "EMA Period", Description = "EMA lookback period used when Show EMA Bias is enabled.", Order = 11, GroupName = "Parameters")]
         public int EmaPeriod { get; set; }
 
         // ---- Direction Toggles ----------------------------------------------
@@ -1008,55 +1069,55 @@ namespace NinjaTrader.NinjaScript.Indicators
 
 namespace NinjaTrader.NinjaScript.Indicators
 {
-    public partial class Indicator : NinjaTrader.Gui.NinjaScript.IndicatorRenderBase
-    {
-        private GaugeCluster[] cacheGaugeCluster;
-        public GaugeCluster GaugeCluster(int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
-        {
-            return GaugeCluster(Input, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
-        }
+	public partial class Indicator : NinjaTrader.Gui.NinjaScript.IndicatorRenderBase
+	{
+		private GaugeCluster[] cacheGaugeCluster;
+		public GaugeCluster GaugeCluster(GaugeClusterPreset instrumentPreset, int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, double atrScaleMaxTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
+		{
+			return GaugeCluster(Input, instrumentPreset, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, atrScaleMaxTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
+		}
 
-        public GaugeCluster GaugeCluster(ISeries<double> input, int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
-        {
-            if (cacheGaugeCluster != null)
-                for (int idx = 0; idx < cacheGaugeCluster.Length; idx++)
-                    if (cacheGaugeCluster[idx] != null && cacheGaugeCluster[idx].AdxPeriod == adxPeriod && cacheGaugeCluster[idx].AdxLowThreshold == adxLowThreshold && cacheGaugeCluster[idx].AdxHighThreshold == adxHighThreshold && cacheGaugeCluster[idx].RsiPeriod == rsiPeriod && cacheGaugeCluster[idx].RsiSmooth == rsiSmooth && cacheGaugeCluster[idx].AtrPeriod == atrPeriod && cacheGaugeCluster[idx].AtrFloorTicks == atrFloorTicks && cacheGaugeCluster[idx].AtrCeilingTicks == atrCeilingTicks && cacheGaugeCluster[idx].EmaPeriod == emaPeriod && cacheGaugeCluster[idx].ShowAdxDirection == showAdxDirection && cacheGaugeCluster[idx].ShowDiBar == showDiBar && cacheGaugeCluster[idx].ShowEmaBias == showEmaBias && cacheGaugeCluster[idx].EnableAlerts == enableAlerts && cacheGaugeCluster[idx].AlertOnAdxMomentum == alertOnAdxMomentum && cacheGaugeCluster[idx].AlertOnDiCross == alertOnDiCross && cacheGaugeCluster[idx].AlertOnAtrLock == alertOnAtrLock && cacheGaugeCluster[idx].AlertOnRsiExtreme == alertOnRsiExtreme && cacheGaugeCluster[idx].AlertCooldownSeconds == alertCooldownSeconds && cacheGaugeCluster[idx].AlertSoundFile == alertSoundFile && cacheGaugeCluster[idx].Position == position && cacheGaugeCluster[idx].OffsetX == offsetX && cacheGaugeCluster[idx].OffsetY == offsetY && cacheGaugeCluster[idx].SizePercent == sizePercent && cacheGaugeCluster[idx].BackgroundOpacity == backgroundOpacity && cacheGaugeCluster[idx].EqualsInput(input))
-                        return cacheGaugeCluster[idx];
-            return CacheIndicator<GaugeCluster>(new GaugeCluster(){ AdxPeriod = adxPeriod, AdxLowThreshold = adxLowThreshold, AdxHighThreshold = adxHighThreshold, RsiPeriod = rsiPeriod, RsiSmooth = rsiSmooth, AtrPeriod = atrPeriod, AtrFloorTicks = atrFloorTicks, AtrCeilingTicks = atrCeilingTicks, EmaPeriod = emaPeriod, ShowAdxDirection = showAdxDirection, ShowDiBar = showDiBar, ShowEmaBias = showEmaBias, EnableAlerts = enableAlerts, AlertOnAdxMomentum = alertOnAdxMomentum, AlertOnDiCross = alertOnDiCross, AlertOnAtrLock = alertOnAtrLock, AlertOnRsiExtreme = alertOnRsiExtreme, AlertCooldownSeconds = alertCooldownSeconds, AlertSoundFile = alertSoundFile, Position = position, OffsetX = offsetX, OffsetY = offsetY, SizePercent = sizePercent, BackgroundOpacity = backgroundOpacity }, input, ref cacheGaugeCluster);
-        }
-    }
+		public GaugeCluster GaugeCluster(ISeries<double> input, GaugeClusterPreset instrumentPreset, int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, double atrScaleMaxTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
+		{
+			if (cacheGaugeCluster != null)
+				for (int idx = 0; idx < cacheGaugeCluster.Length; idx++)
+					if (cacheGaugeCluster[idx] != null && cacheGaugeCluster[idx].InstrumentPreset == instrumentPreset && cacheGaugeCluster[idx].AdxPeriod == adxPeriod && cacheGaugeCluster[idx].AdxLowThreshold == adxLowThreshold && cacheGaugeCluster[idx].AdxHighThreshold == adxHighThreshold && cacheGaugeCluster[idx].RsiPeriod == rsiPeriod && cacheGaugeCluster[idx].RsiSmooth == rsiSmooth && cacheGaugeCluster[idx].AtrPeriod == atrPeriod && cacheGaugeCluster[idx].AtrFloorTicks == atrFloorTicks && cacheGaugeCluster[idx].AtrCeilingTicks == atrCeilingTicks && cacheGaugeCluster[idx].AtrScaleMaxTicks == atrScaleMaxTicks && cacheGaugeCluster[idx].EmaPeriod == emaPeriod && cacheGaugeCluster[idx].ShowAdxDirection == showAdxDirection && cacheGaugeCluster[idx].ShowDiBar == showDiBar && cacheGaugeCluster[idx].ShowEmaBias == showEmaBias && cacheGaugeCluster[idx].EnableAlerts == enableAlerts && cacheGaugeCluster[idx].AlertOnAdxMomentum == alertOnAdxMomentum && cacheGaugeCluster[idx].AlertOnDiCross == alertOnDiCross && cacheGaugeCluster[idx].AlertOnAtrLock == alertOnAtrLock && cacheGaugeCluster[idx].AlertOnRsiExtreme == alertOnRsiExtreme && cacheGaugeCluster[idx].AlertCooldownSeconds == alertCooldownSeconds && cacheGaugeCluster[idx].AlertSoundFile == alertSoundFile && cacheGaugeCluster[idx].Position == position && cacheGaugeCluster[idx].OffsetX == offsetX && cacheGaugeCluster[idx].OffsetY == offsetY && cacheGaugeCluster[idx].SizePercent == sizePercent && cacheGaugeCluster[idx].BackgroundOpacity == backgroundOpacity && cacheGaugeCluster[idx].EqualsInput(input))
+						return cacheGaugeCluster[idx];
+			return CacheIndicator<GaugeCluster>(new GaugeCluster(){ InstrumentPreset = instrumentPreset, AdxPeriod = adxPeriod, AdxLowThreshold = adxLowThreshold, AdxHighThreshold = adxHighThreshold, RsiPeriod = rsiPeriod, RsiSmooth = rsiSmooth, AtrPeriod = atrPeriod, AtrFloorTicks = atrFloorTicks, AtrCeilingTicks = atrCeilingTicks, AtrScaleMaxTicks = atrScaleMaxTicks, EmaPeriod = emaPeriod, ShowAdxDirection = showAdxDirection, ShowDiBar = showDiBar, ShowEmaBias = showEmaBias, EnableAlerts = enableAlerts, AlertOnAdxMomentum = alertOnAdxMomentum, AlertOnDiCross = alertOnDiCross, AlertOnAtrLock = alertOnAtrLock, AlertOnRsiExtreme = alertOnRsiExtreme, AlertCooldownSeconds = alertCooldownSeconds, AlertSoundFile = alertSoundFile, Position = position, OffsetX = offsetX, OffsetY = offsetY, SizePercent = sizePercent, BackgroundOpacity = backgroundOpacity }, input, ref cacheGaugeCluster);
+		}
+	}
 }
 
 namespace NinjaTrader.NinjaScript.MarketAnalyzerColumns
 {
-    public partial class MarketAnalyzerColumn : MarketAnalyzerColumnBase
-    {
-        public Indicators.GaugeCluster GaugeCluster(int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
-        {
-            return indicator.GaugeCluster(Input, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
-        }
+	public partial class MarketAnalyzerColumn : MarketAnalyzerColumnBase
+	{
+		public Indicators.GaugeCluster GaugeCluster(GaugeClusterPreset instrumentPreset, int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, double atrScaleMaxTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
+		{
+			return indicator.GaugeCluster(Input, instrumentPreset, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, atrScaleMaxTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
+		}
 
-        public Indicators.GaugeCluster GaugeCluster(ISeries<double> input , int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
-        {
-            return indicator.GaugeCluster(input, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
-        }
-    }
+		public Indicators.GaugeCluster GaugeCluster(ISeries<double> input , GaugeClusterPreset instrumentPreset, int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, double atrScaleMaxTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
+		{
+			return indicator.GaugeCluster(input, instrumentPreset, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, atrScaleMaxTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
+		}
+	}
 }
 
 namespace NinjaTrader.NinjaScript.Strategies
 {
-    public partial class Strategy : NinjaTrader.Gui.NinjaScript.StrategyRenderBase
-    {
-        public Indicators.GaugeCluster GaugeCluster(int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
-        {
-            return indicator.GaugeCluster(Input, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
-        }
+	public partial class Strategy : NinjaTrader.Gui.NinjaScript.StrategyRenderBase
+	{
+		public Indicators.GaugeCluster GaugeCluster(GaugeClusterPreset instrumentPreset, int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, double atrScaleMaxTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
+		{
+			return indicator.GaugeCluster(Input, instrumentPreset, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, atrScaleMaxTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
+		}
 
-        public Indicators.GaugeCluster GaugeCluster(ISeries<double> input , int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
-        {
-            return indicator.GaugeCluster(input, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
-        }
-    }
+		public Indicators.GaugeCluster GaugeCluster(ISeries<double> input , GaugeClusterPreset instrumentPreset, int adxPeriod, double adxLowThreshold, double adxHighThreshold, int rsiPeriod, int rsiSmooth, int atrPeriod, double atrFloorTicks, double atrCeilingTicks, double atrScaleMaxTicks, int emaPeriod, bool showAdxDirection, bool showDiBar, bool showEmaBias, bool enableAlerts, bool alertOnAdxMomentum, bool alertOnDiCross, bool alertOnAtrLock, bool alertOnRsiExtreme, int alertCooldownSeconds, string alertSoundFile, GaugeClusterPosition position, int offsetX, int offsetY, int sizePercent, int backgroundOpacity)
+		{
+			return indicator.GaugeCluster(input, instrumentPreset, adxPeriod, adxLowThreshold, adxHighThreshold, rsiPeriod, rsiSmooth, atrPeriod, atrFloorTicks, atrCeilingTicks, atrScaleMaxTicks, emaPeriod, showAdxDirection, showDiBar, showEmaBias, enableAlerts, alertOnAdxMomentum, alertOnDiCross, alertOnAtrLock, alertOnRsiExtreme, alertCooldownSeconds, alertSoundFile, position, offsetX, offsetY, sizePercent, backgroundOpacity);
+		}
+	}
 }
 
 #endregion
